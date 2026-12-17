@@ -8,7 +8,10 @@ use DateTimeImmutable;
 use Psr\Clock\ClockInterface;
 use Vortos\Backup\Event\BackupEvent;
 use Vortos\Backup\Event\BackupEventSinkInterface;
+use Vortos\Backup\PgBackRest\ArchiveQueueWatch;
+use Vortos\Backup\PgBackRest\PgBackRestRepositoryRole;
 use Vortos\Backup\Schedule\BackupSchedule;
+use Vortos\Backup\Schedule\BackupScheduleType;
 
 /**
  * R8-6 (A8): the framework-owned backup runtime. A single, long-running, in-container process that
@@ -52,6 +55,10 @@ final class BackupWorker
          * timer can appear at any moment the database restarts; null where no recovery objective is declared.
          */
         private readonly ?\Vortos\Backup\Pitr\CheckpointerWaker $checkpointerWaker = null,
+        /** Keeps each failed attempt's reason beyond the log window; null records nothing. */
+        private readonly ?BackupRunFailureLogInterface $failures = null,
+        /** Warns as the archive-push queue fills and owes a full after a drop; null without pgBackRest's queue max. */
+        private readonly ?ArchiveQueueWatch $archiveQueue = null,
     ) {
         $this->schedules = array_values([...$schedules]);
     }
@@ -75,6 +82,18 @@ final class BackupWorker
             $wake = $this->checkpointerWaker->ensure($now);
             if ($wake->outcome->isReportable()) {
                 $log[] = ['schedule' => 'archive-timeout-keeper', 'result' => $wake->summary()];
+            }
+        }
+
+        // Also before the schedules: an owed full is the most urgent backup there is, since nothing taken
+        // before the drop can be recovered past it.
+        if ($this->archiveQueue !== null) {
+            $reading = $this->archiveQueue->observe($now);
+            foreach ($reading->notes as $note) {
+                $log[] = ['schedule' => 'archive-queue', 'result' => $note];
+            }
+            if ($reading->archivingHealthy) {
+                $log = [...$log, ...$this->takeOwedFulls($this->archiveQueue, $now)];
             }
         }
 
@@ -130,8 +149,13 @@ final class BackupWorker
 
     private function fire(BackupSchedule $schedule, ScheduleState $state, DateTimeImmutable $now): string
     {
+        // The occurrence this run is for: the first cron time after the last one fired. Every attempt
+        // at it — the first and each retry — names the same occurrence, so the runner can tell that a
+        // backup an earlier attempt already took is there. Unknown on a cold start.
+        $occurrence = $state->lastFiredAt === null ? null : $this->evaluator->nextDueAfter($schedule->cron, $state->lastFiredAt);
+
         try {
-            $outcome = $this->runner->execute($schedule);
+            $outcome = $this->runner->execute($schedule, $occurrence);
 
             // A skipped occurrence did not happen, so it is still owed. Leaving the watermark alone
             // keeps the schedule due, and the next tick retries once the lock clears — typically
@@ -152,6 +176,7 @@ final class BackupWorker
             return 'fired: ' . $outcome->summary;
         } catch (\Throwable $e) {
             $attempts = $state->consecutiveFailures + 1;
+            $this->recordFailure(BackupRunFailure::of($schedule, $occurrence, $attempts, $attempts >= $this->maxRetries, $e->getMessage(), $now));
 
             if ($attempts >= $this->maxRetries) {
                 // Give up until the next cron occurrence, and raise a dead-man alert.
@@ -165,6 +190,66 @@ final class BackupWorker
             $this->state->put($schedule->name, $state->failed($retryAfter));
 
             return sprintf('failed (attempt %d, retry after %s): %s', $attempts, $retryAfter->format('H:i:s'), $e->getMessage());
+        }
+    }
+
+    /**
+     * The full backups owed since WAL was dropped, one per pgBackRest repository, through the repository's
+     * own full schedule. The drop time is the occurrence, so a full that already ran since (the regular
+     * weekly one, or an operator's) settles the debt without another. A failure backs off and stays owed:
+     * the repository probe and the gap alert keep paging until it is paid.
+     *
+     * @return list<array{schedule: string, result: string}>
+     */
+    private function takeOwedFulls(ArchiveQueueWatch $watch, DateTimeImmutable $now): array
+    {
+        $log = [];
+        foreach (PgBackRestRepositoryRole::cases() as $role) {
+            $owed = $watch->owedState($role);
+            if ($owed->lastFiredAt === null || ($owed->retryAfter !== null && $now < $owed->retryAfter)) {
+                continue;
+            }
+
+            $full = null;
+            foreach ($this->schedules as $schedule) {
+                if ($schedule->type === BackupScheduleType::PgBackRestFull && $schedule->repository === $role) {
+                    $full = $schedule;
+                    break;
+                }
+            }
+            if ($full === null) {
+                $watch->settle($role);
+                continue;
+            }
+
+            try {
+                $outcome = $this->runner->execute($full, $owed->lastFiredAt);
+                if ($outcome->isSkipped()) {
+                    continue;
+                }
+                $watch->settle($role);
+                $log[] = ['schedule' => $full->name, 'result' => 'full after dropped WAL: ' . $outcome->summary];
+            } catch (\Throwable $e) {
+                $attempt = $owed->consecutiveFailures + 1;
+                $this->recordFailure(BackupRunFailure::of($full, $owed->lastFiredAt, $attempt, false, 'full owed after dropped WAL: ' . $e->getMessage(), $now));
+                $retryAfter = $now->modify('+' . $this->backoffSeconds($attempt) . ' seconds');
+                $watch->putOwedState($role, $owed->failed($retryAfter));
+                $log[] = ['schedule' => $full->name, 'result' => sprintf('full after dropped WAL failed (attempt %d, retry after %s): %s', $attempt, $retryAfter->format('H:i:s'), $e->getMessage())];
+            }
+        }
+
+        return $log;
+    }
+
+    /**
+     * Best effort, never a reason to stop: a database that cannot take the row must not turn a failed
+     * backup into a crashed worker that takes no backups at all.
+     */
+    private function recordFailure(BackupRunFailure $failure): void
+    {
+        try {
+            $this->failures?->record($failure);
+        } catch (\Throwable) {
         }
     }
 

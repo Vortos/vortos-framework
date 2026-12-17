@@ -62,6 +62,12 @@ validated at config time and asserted by the TCK (`Testing\*ConformanceTestCase`
 | `VORTOS_BACKUP_KEY_PREFIX` | `backups` | object key prefix |
 | `VORTOS_BACKUP_LOCK_DIR` | `<project>/var/backup-locks` | single-flight locks |
 | `VORTOS_BACKUP_MONGO_URI` | _(empty)_ | mongodump `--uri` |
+| `VORTOS_BACKUP_DRILL_NETWORK` | _(empty)_ | network the drill containers join; give drills their own, joined only by the backup node, never the data network |
+| `VORTOS_BACKUP_DRILL_MEMORY` | _(none)_ | memory ceiling per drill container (`3g`), swap included; must exceed the logical drill's 2 GiB data tmpfs by 256 MiB |
+| `VORTOS_BACKUP_DRILL_CPUS` | _(none)_ | CPU ceiling per drill container (`1.0`) |
+
+Every drill container also runs at a quarter of the default CPU weight, with a process limit of 1024 and an OOM
+score of 500, so on a host shared with production the drill yields CPU and is killed first (`ContainerResources`).
 
 ## pgBackRest (physical backups and the WAL archive)
 
@@ -88,8 +94,20 @@ retention, compression) is pgBackRest's own configuration, baked into the databa
 - The **`pgbackrest-repository` probe** (Monitoring) pages when the repository is unreadable or not ok,
   when the newest backup or full is older than its schedule allows, or when the server reports segments
   archived that the repository never stored (`archive-push-queue-max` overflow).
+- **The archive queue is watched before it overflows.** Declare pgBackRest's own limit,
+  `->pgBackRest(..., archivePushQueueMaxBytes: 2 * 1024 ** 3)`, and every worker tick compares the WAL
+  waiting to be archived with it: `backup.archive_queue_filling` at 50 % and 75 % (warning) and 90 %
+  (critical), once per level on the way up. If the queue is dropped anyway, `backup.archive_gap` pages and a
+  full backup of every repository is owed; the worker takes it, through that repository's full schedule, as
+  soon as archiving works again, and the debt survives a restart (it lives in the schedule state store).
 - The recovery-time projection anchors on the newest pgBackRest backup when pgBackRest is declared.
-- Operator: `backup:pgbackrest status|info|check|backup --type=full|diff|verify|drill`.
+- **Verify is judged on what it checked, never its exit code.** `pgbackrest verify` exits 0 whatever it
+  finds; a repository it cannot read at all is `status: error` on stdout. The framework runs it with
+  `--output=text --verbose` and passes only on `status: ok` with at least one backup valid and every WAL
+  file it checked valid. `->pgBackRestVerify(..., scope: PgBackRestVerifyScope::NewestBackup)` verifies the
+  newest backup set and the WAL that makes it consistent (`--set`), about one full backup's worth of reads —
+  the choice for a copy whose provider meters or caps downloads.
+- Operator: `backup:pgbackrest status|info|check|backup --type=full|diff|verify [--set=<label>|newest]|drill`.
 - **Cutover.** Remove the framework `physical_base` backup and drill from the schedule, ship the image with
   pgBackRest as the only `archive_command`, then `backup:pitr:retire` (dry run) and `--apply`: it deletes
   every framework base backup and WAL segment, store and catalog, and refuses while either is still
@@ -111,11 +129,28 @@ versions stay, and pgBackRest's `--repo-target-time` reads the repository as it 
     // ... primary schedules as above ...
     ->pgBackRestFull('0 3 * * 0', name: 'pgbackrest-offsite-full', offsite: true)
     ->pgBackRestDifferential('0 3 * * 1-6', name: 'pgbackrest-offsite-diff', offsite: true)
+    ->pgBackRestVerify('0 4 * * 3', name: 'pgbackrest-offsite-verify', offsite: true, scope: PgBackRestVerifyScope::NewestBackup)
     ->pgBackRestDrill('0 5 * * 0', name: 'pgbackrest-offsite-drill', offsite: true))
 ```
 
-- pgBackRest pushes WAL to every repository; backups are per repository, so the copy has its own schedules.
-  A full and a drill are required at load.
+- Backups are per repository, so the copy has its own schedules. A full and a drill are required at load.
+- **Feed it WAL by copy, not from the archive_command** (`walCopyConfig` + `primaryArchiveConfig`). archive-push
+  reports a segment archived only once every repository it knows has it, so an outage at the off-site provider
+  stalls archiving to the primary too, and at `archive-push-queue-max` pgBackRest drops the WAL from both. Give
+  the server an archive config naming the primary alone, and a second config naming the copy alone (under its
+  own index, so its key env vars apply); run `vortos:backup:pgbackrest-wal-copy` beside the backup worker (never
+  inside it: an off-site backup waits for its last segment to be copied). It copies every segment newer than the
+  copy's newest, oldest first, timeline histories before segments; a failure stops at that segment and the next
+  tick retries, so nothing is skipped. `backup.offsite_wal_lagging` fires after an hour behind (warning) and a
+  day (critical); the probe allows 60 segments of lag. `check` uses the primary-only config; off-site backups
+  wait up to 10 minutes for their last segment.
+
+  ```php
+  offsite: new PgBackRestOffsite(repo: 2, /* ... */, walCopyConfig: '/etc/pgbackrest/offsite-copy.conf',
+      primaryArchiveConfig: '/etc/pgbackrest/archive-primary.conf'),
+  // postgresql.conf: archive_command = 'pgbackrest --config=/etc/pgbackrest/archive-primary.conf --stanza=main archive-push %p'
+  // the database image must create the copy spool (default /var/spool/pgbackrest/offsite-copy).
+  ```
 - With a copy declared, every command names its repository (`--repo=N`): unnamed, `info` merges both and a
   healthy primary would hide a stale copy.
 - The **`pgbackrest-offsite-repository` probe** judges the copy on its own schedules and archive, and reads

@@ -21,6 +21,7 @@ use Psr\Log\LoggerInterface;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Extension\Extension;
 use Symfony\Component\DependencyInjection\ContainerInterface;
+use Symfony\Component\DependencyInjection\Definition;
 use Symfony\Component\DependencyInjection\Reference;
 use Vortos\Backup\Catalog\BackupCatalogReadModelInterface;
 use Vortos\Backup\Catalog\BackupCatalogRepositoryInterface;
@@ -168,6 +169,12 @@ final class BackupExtension extends Extension
         $drillImage = (string) ($_ENV['VORTOS_BACKUP_DRILL_IMAGE'] ?? 'postgres:18-alpine');
         // The shared network the drill container must join so the backup node can reach it by name.
         $drillNetwork = (string) ($_ENV['VORTOS_BACKUP_DRILL_NETWORK'] ?? '');
+        // What each drill container may take from the host it shares with production (ContainerResources):
+        // a memory ceiling (e.g. 3g) and a CPU ceiling (e.g. 1.0). Lower CPU priority, a process limit and
+        // being first in line for the OOM killer apply regardless.
+        $drillResources = new Definition(\Vortos\Backup\Drill\Container\ContainerResources::class);
+        $drillResources->setFactory([\Vortos\Backup\Drill\Container\ContainerResources::class, 'forDrill'])
+            ->setArguments([(string) ($_ENV['VORTOS_BACKUP_DRILL_MEMORY'] ?? ''), (string) ($_ENV['VORTOS_BACKUP_DRILL_CPUS'] ?? '')]);
         $drillAllowSharedHost = filter_var($_ENV['VORTOS_BACKUP_DRILL_ALLOW_SHARED_HOST'] ?? false, FILTER_VALIDATE_BOOL);
         $primaryDsn = (string) ($_ENV['VORTOS_WRITE_DB_DSN'] ?? '');
         // Tables a restored drill database must contain rows in, comma-separated. Left empty the
@@ -515,6 +522,7 @@ final class BackupExtension extends Extension
                 ->setArgument('$runtime', new Reference(\Vortos\Backup\Drill\Container\ContainerRuntimeInterface::class))
                 ->setArgument('$image', $drillImage)
                 ->setArgument('$network', $drillNetwork !== '' ? $drillNetwork : null)
+                ->setArgument('$resources', $drillResources)
                 ->setPublic(false);
             $container->setAlias(DrillEnvironmentProvisionerInterface::class, \Vortos\Backup\Drill\Driver\Postgres\ContainerizedDatabaseProvisioner::class);
 
@@ -554,6 +562,7 @@ final class BackupExtension extends Extension
                 ->setArgument('$source', new Reference(Connection::class))
                 ->setArgument('$image', $drillImage)
                 ->setArgument('$network', $drillNetwork !== '' ? $drillNetwork : null)
+                ->setArgument('$resources', $drillResources)
                 ->setArgument('$pgdata', $drillPitrPgdata)
                 ->setPublic(false);
 
@@ -586,12 +595,26 @@ final class BackupExtension extends Extension
                 // The same invariants as every other drill (CollectInvariantChecksPass fills this).
                 ->setArgument('$invariantChecks', [])
                 ->setArgument('$network', $drillNetwork !== '' ? $drillNetwork : null)
+                ->setArgument('$resources', $drillResources)
                 ->setArgument('$timeoutSeconds', $drillPitrTimeout)
                 ->setPublic(false);
             $container->register(\Vortos\Backup\PgBackRest\PgBackRestLifecycle::class, \Vortos\Backup\PgBackRest\PgBackRestLifecycle::class)
                 ->setFactory([new Reference(\Vortos\Backup\PgBackRest\PgBackRestFactory::class), 'lifecycle'])
                 ->setArgument('$client', new Reference(\Vortos\Backup\PgBackRest\PgBackRestClient::class))
                 ->setArgument('$drill', new Reference(\Vortos\Backup\PgBackRest\PgBackRestDrill::class))
+                ->setPublic(false);
+            $container->register(\Vortos\Backup\PgBackRest\ArchiveQueueWatch::class, \Vortos\Backup\PgBackRest\ArchiveQueueWatch::class)
+                ->setFactory([new Reference(\Vortos\Backup\PgBackRest\PgBackRestFactory::class), 'archiveQueueWatch'])
+                ->setArgument('$archiver', new Reference(\Vortos\Backup\DR\ArchiverStatusReaderInterface::class))
+                ->setArgument('$segmentSize', new Reference(\Vortos\Backup\Health\PgSettingsWalFileSizeResolver::class))
+                ->setArgument('$primary', new Reference(\Vortos\Backup\PgBackRest\PgBackRestRepositoryInspector::class))
+                ->setArgument('$state', new Reference(\Vortos\Backup\Runtime\ScheduleStateStoreInterface::class))
+                ->setArgument('$events', new Reference(BackupEventSinkInterface::class))
+                ->setPublic(false);
+            $container->register(\Vortos\Backup\PgBackRest\PgBackRestWalCopier::class, \Vortos\Backup\PgBackRest\PgBackRestWalCopier::class)
+                ->setFactory([new Reference(\Vortos\Backup\PgBackRest\PgBackRestFactory::class), 'walCopier'])
+                ->setArgument('$client', new Reference(\Vortos\Backup\PgBackRest\PgBackRestClient::class))
+                ->setArgument('$events', new Reference(BackupEventSinkInterface::class))
                 ->setPublic(false);
             $container->register('vortos.backup.pgbackrest.anchor_reader', \Vortos\Backup\DR\PitrAnchorReaderInterface::class)
                 ->setFactory([new Reference(\Vortos\Backup\PgBackRest\PgBackRestFactory::class), 'anchorReader'])
@@ -708,6 +731,11 @@ final class BackupExtension extends Extension
             ->setArgument('$inspector', new Reference(\Vortos\Backup\PgBackRest\PgBackRestRepositoryInspector::class))
             ->setArgument('$loader', new Reference(\Vortos\Backup\Config\BackupConfigLoader::class))
             ->setArgument('$offsiteInspector', new Reference('vortos.backup.pgbackrest.offsite_inspector'))
+            ->addTag('console.command')->setPublic(false);
+
+        $container->register(\Vortos\Backup\Console\BackupPgBackRestWalCopyCommand::class, \Vortos\Backup\Console\BackupPgBackRestWalCopyCommand::class)
+            ->setArgument('$copier', new Reference(\Vortos\Backup\PgBackRest\PgBackRestWalCopier::class, ContainerInterface::NULL_ON_INVALID_REFERENCE))
+            ->setArgument('$clock', new Reference(SystemClock::class))
             ->addTag('console.command')->setPublic(false);
 
         $container->register(\Vortos\Backup\DR\RecoveryObjectivesInspectorFactory::class, \Vortos\Backup\DR\RecoveryObjectivesInspectorFactory::class)
@@ -914,6 +942,7 @@ final class BackupExtension extends Extension
             ->setArgument('$storeKey', $storeKey)
             ->setArgument('$drillRunner', new Reference(DrillRunner::class, ContainerInterface::NULL_ON_INVALID_REFERENCE))
             ->setArgument('$pgBackRest', new Reference(\Vortos\Backup\PgBackRest\PgBackRestLifecycle::class, ContainerInterface::NULL_ON_INVALID_REFERENCE))
+            ->setArgument('$catalog', new Reference(BackupCatalogReadModelInterface::class))
             ->setPublic(false);
         $container->setAlias(\Vortos\Backup\Runtime\BackupLifecycleRunnerInterface::class, \Vortos\Backup\Runtime\BackupLifecycleRunner::class)->setPublic(false);
 
@@ -941,7 +970,22 @@ final class BackupExtension extends Extension
             ->setArgument('$events', new Reference(BackupEventSinkInterface::class))
             ->setArgument('$evaluator', new Reference(\Vortos\Backup\Runtime\CronDueEvaluator::class))
             ->setArgument('$checkpointerWaker', new Reference(\Vortos\Backup\Pitr\CheckpointerWaker::class))
+            ->setArgument('$failures', new Reference(\Vortos\Backup\Runtime\BackupRunFailureLogInterface::class))
+            ->setArgument('$archiveQueue', new Reference(\Vortos\Backup\PgBackRest\ArchiveQueueWatch::class, ContainerInterface::NULL_ON_INVALID_REFERENCE))
             ->setPublic(false);
+
+        // Each failed attempt's reason, kept past the log window (default 90 days; pruned as rows are added).
+        $failureRetentionDays = (int) ($_ENV['VORTOS_BACKUP_FAILURE_RETENTION_DAYS'] ?? 90);
+        $container->register(\Vortos\Backup\Runtime\DbalBackupRunFailureLog::class, \Vortos\Backup\Runtime\DbalBackupRunFailureLog::class)
+            ->setArgument('$connection', new Reference(Connection::class))
+            ->setArgument('$table', $prefix . 'backup_run_failure')
+            ->setArgument('$clock', new Reference(SystemClock::class))
+            ->setArgument('$retentionDays', $failureRetentionDays > 0 ? $failureRetentionDays : 90)
+            ->setPublic(false);
+        $container->setAlias(\Vortos\Backup\Runtime\BackupRunFailureLogInterface::class, \Vortos\Backup\Runtime\DbalBackupRunFailureLog::class)->setPublic(false);
+        $container->register(\Vortos\Backup\Console\BackupFailuresCommand::class, \Vortos\Backup\Console\BackupFailuresCommand::class)
+            ->setArgument('$failures', new Reference(\Vortos\Backup\Runtime\BackupRunFailureLogInterface::class))
+            ->addTag('console.command')->setPublic(false);
 
         $container->register(\Vortos\Backup\Console\BackupWorkerCommand::class, \Vortos\Backup\Console\BackupWorkerCommand::class)
             ->setArgument('$worker', new Reference(\Vortos\Backup\Runtime\BackupWorker::class))
@@ -960,6 +1004,16 @@ final class BackupExtension extends Extension
                 ->setArgument('$command', 'php bin/console vortos:backup:worker')
                 ->setArgument('$description', 'Vortos containerized backup lifecycle (backup/retention/drill)')
                 ->setArgument('$stopwaitsecs', 300)
+                ->setArgument('$drainDeadline', 25)
+                ->addTag(\Vortos\Docker\DependencyInjection\DockerExtension::WORKER_TAG)
+                ->setPublic(false);
+            // Beside it, never inside it: an off-site backup waits for WAL this copies. Idles where nothing
+            // is copied (no off-site repository fed by copy).
+            $container->register('vortos.backup.pgbackrest_wal_copy_process', \Vortos\Docker\Worker\WorkerProcessDefinition::class)
+                ->setArgument('$name', 'backup-wal-copy')
+                ->setArgument('$command', 'php bin/console vortos:backup:pgbackrest-wal-copy --interval=30')
+                ->setArgument('$description', 'Vortos off-site WAL copy (pgBackRest primary to off-site repository)')
+                ->setArgument('$stopwaitsecs', 330)
                 ->setArgument('$drainDeadline', 25)
                 ->addTag(\Vortos\Docker\DependencyInjection\DockerExtension::WORKER_TAG)
                 ->setPublic(false);

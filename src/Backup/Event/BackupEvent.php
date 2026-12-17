@@ -41,6 +41,22 @@ final readonly class BackupEvent
      */
     public const TYPE_STALE = 'backup.stale';
 
+    /**
+     * WAL waiting to be archived passed 50, 75 or 90 % of pgBackRest's archive-push-queue-max (the level is
+     * the event's scope). At 100 % pgBackRest drops it. See {@see \Vortos\Backup\PgBackRest\ArchiveQueueWatch}.
+     */
+    public const TYPE_ARCHIVE_QUEUE_FILLING = 'backup.archive_queue_filling';
+
+    /** pgBackRest dropped WAL it could not archive: point-in-time recovery has a hole until a new full. */
+    public const TYPE_ARCHIVE_GAP = 'backup.archive_gap';
+
+    /**
+     * The off-site repository's WAL trails the primary's by more than an hour (warning) or a day (critical):
+     * the copier cannot reach it or is not running. The level is the scope. Past the primary's retention
+     * the WAL it still needs is gone. See {@see \Vortos\Backup\PgBackRest\PgBackRestWalCopier}.
+     */
+    public const TYPE_OFFSITE_WAL_LAGGING = 'backup.offsite_wal_lagging';
+
     public function __construct(
         public string $type,
         public BackupEventSeverity $severity,
